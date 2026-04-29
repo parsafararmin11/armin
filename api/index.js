@@ -1,8 +1,10 @@
-export const config = { runtime: "edge" };
+export const config = {
+  runtime: "edge",
+};
 
-const TARGET_BASE = (process.env.TARGET_DOMAIN || "").replace(/\/$/, "");
+const UPSTREAM_BASE = (process.env.UPSTREAM_HOST || "").replace(/\/$/, "");
 
-const STRIP_HEADERS = new Set([
+const HOP_BY_HOP_HEADERS = new Set([
   "host",
   "connection",
   "keep-alive",
@@ -18,57 +20,69 @@ const STRIP_HEADERS = new Set([
   "x-forwarded-port",
 ]);
 
-export default async function handler(req) {
-  if (!TARGET_BASE) {
-    
-    return new Response("Misconfigured: TARGET_DOMAIN is not set", {
-      status: 500,
-
-    });
+export default async function relayHandler(request) {
+  if (!UPSTREAM_BASE) {
+    return new Response(
+      "Misconfigured: UPSTREAM_HOST is not set",
+      { status: 500 }
+    );
   }
 
   try {
-    const pathStart = req.url.indexOf("/", 8);
-    const targetUrl =
-      pathStart === -1
-        ? TARGET_BASE + "/"
-        : TARGET_BASE + req.url.slice(pathStart);
+    const slashIndex = request.url.indexOf("/", 8);
 
+    const destinationUrl =
+      slashIndex === -1
+        ? `${UPSTREAM_BASE}/`
+        : `${UPSTREAM_BASE}${request.url.slice(slashIndex)}`;
 
-    const out = new Headers();
-  
-    let clientIp = null;
-  
-    for (const [k, v] of req.headers) {
-      if (STRIP_HEADERS.has(k)) continue;
-      if (k.startsWith("x-vercel-")) continue;
-      if (k === "x-real-ip") {
-        clientIp = v;
+    const outgoingHeaders = new Headers();
+    let forwardedIp = null;
+
+    for (const [headerKey, headerValue] of request.headers) {
+      if (
+        HOP_BY_HOP_HEADERS.has(headerKey) ||
+        headerKey.startsWith("x-vercel-")
+      ) {
         continue;
       }
-      if (k === "x-forwarded-for") {
-        if (!clientIp) clientIp = v;
+
+      if (headerKey === "x-real-ip") {
+        forwardedIp = headerValue;
         continue;
       }
-    
-      out.set(k, v);
+
+      if (headerKey === "x-forwarded-for") {
+        if (!forwardedIp) forwardedIp = headerValue;
+        continue;
+      }
+
+      outgoingHeaders.set(headerKey, headerValue);
     }
-  
-    if (clientIp) out.set("x-forwarded-for", clientIp);
 
-    const method = req.method;
-    const hasBody = method !== "GET" && method !== "HEAD";
+    if (forwardedIp) {
+      outgoingHeaders.set("x-forwarded-for", forwardedIp);
+    }
 
-    return await fetch(targetUrl, {
-      method,
-      headers: out,
-      body: hasBody ? req.body : undefined,
+    const httpMethod = request.method;
+    const shouldIncludeBody =
+      httpMethod !== "GET" && httpMethod !== "HEAD";
+
+    const upstreamResponse = await fetch(destinationUrl, {
+      method: httpMethod,
+      headers: outgoingHeaders,
+      body: shouldIncludeBody ? request.body : undefined,
       duplex: "half",
       redirect: "manual",
     });
 
-  } catch (err) {
-    console.error("relay error:", err);
-    return new Response("Bad Gateway: Tunnel Failed", { status: 502 });
+    return upstreamResponse;
+  } catch (error) {
+    console.error("relay error:", error);
+
+    return new Response(
+      "Bad Gateway: Tunnel Failed",
+      { status: 502 }
+    );
   }
 }
